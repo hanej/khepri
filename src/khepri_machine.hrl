@@ -72,6 +72,11 @@
 %% This is emitted internally by the `handle_aux/5' callback clause which
 %% handles the `tick' Ra aux effect.
 
+-record(batch, {commands = [] :: [#put{}]}).
+%% A command introduced in machine version 3 which batches multiple `#put{}'
+%% commands into a single Raft log entry, reducing consensus overhead when
+%% writing many nodes at once.
+
 %% Old commands, kept for backward-compatibility.
 
 -record(unregister_projection, {name :: khepri_projection:name()}).

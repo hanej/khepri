@@ -1465,7 +1465,8 @@ walk_back_up_the_tree(
     TreeOptions = #{props_to_return => [payload,
                                         payload_version,
                                         child_list_version,
-                                        child_list_length]},
+                                        child_list_length,
+                                        child_names]},
     NodeProps = gather_node_props(Child1, TreeOptions),
     AppliedChangesAcc1 = AppliedChangesAcc#{Path => {create, NodeProps}},
 
@@ -1487,7 +1488,8 @@ walk_back_up_the_tree(
     TreeOptions = #{props_to_return => [payload,
                                         payload_version,
                                         child_list_version,
-                                        child_list_length]},
+                                        child_list_length,
+                                        child_names]},
     InitialNodeProps = gather_node_props(
                          maps:get(ChildName, ParentNode#node.child_nodes),
                          TreeOptions),

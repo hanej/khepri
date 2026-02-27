@@ -35,6 +35,7 @@
 
          put/2, put/3, put/4,
          put_many/2, put_many/3, put_many/4,
+         put_batch/1, put_batch/2, put_batch/3,
          create/2, create/3, create/4,
          update/2, update/3, update/4,
          compare_and_swap/3, compare_and_swap/4, compare_and_swap/5,
@@ -515,6 +516,84 @@ put_many(StoreId, PathPattern, Data) ->
 
 put_many(StoreId, PathPattern, Data, Options) ->
     do_put(StoreId, PathPattern, Data, Options).
+
+%% -------------------------------------------------------------------
+%% put_batch().
+%% -------------------------------------------------------------------
+
+-spec put_batch(Items) -> Ret when
+      Items :: [BatchItem],
+      BatchItem :: {PathPattern, Data} | {PathPattern, Data, ItemOptions},
+      PathPattern :: khepri_path:pattern(),
+      Data :: khepri_payload:payload() | khepri:data() | fun(),
+      ItemOptions :: khepri:tree_options() | khepri:put_options(),
+      Ret :: khepri:ok([khepri_machine:write_ret()]) | khepri:error().
+%% @doc Puts multiple tree nodes in a single Raft log entry.
+%%
+%% Calling this function is the same as calling `put_batch(StoreId, Items)'
+%% with the default store ID (see {@link
+%% khepri_cluster:get_default_store_id/0}).
+%%
+%% @see put_batch/2.
+%% @see put_batch/3.
+
+put_batch(Items) ->
+    StoreId = khepri_cluster:get_default_store_id(),
+    put_batch(StoreId, Items).
+
+-spec put_batch(StoreId, Items) -> Ret when
+      StoreId :: khepri:store_id(),
+      Items :: [BatchItem],
+      BatchItem :: {PathPattern, Data} | {PathPattern, Data, ItemOptions},
+      PathPattern :: khepri_path:pattern(),
+      Data :: khepri_payload:payload() | khepri:data() | fun(),
+      ItemOptions :: khepri:tree_options() | khepri:put_options(),
+      Ret :: khepri:ok([khepri_machine:write_ret()]) | khepri:error().
+%% @doc Puts multiple tree nodes in a single Raft log entry.
+%%
+%% Calling this function is the same as calling
+%% `put_batch(StoreId, Items, #{})'.
+%%
+%% @see put_batch/3.
+
+put_batch(StoreId, Items) ->
+    put_batch(StoreId, Items, #{}).
+
+-spec put_batch(StoreId, Items, Options) -> Ret when
+      StoreId :: khepri:store_id(),
+      Items :: [BatchItem],
+      BatchItem :: {PathPattern, Data} | {PathPattern, Data, ItemOptions},
+      PathPattern :: khepri_path:pattern(),
+      Data :: khepri_payload:payload() | khepri:data() | fun(),
+      ItemOptions :: khepri:tree_options() | khepri:put_options(),
+      Options :: khepri:command_options(),
+      Ret :: khepri:ok([khepri_machine:write_ret()]) |
+             khepri:error() |
+             khepri_machine:async_ret().
+%% @doc Puts multiple tree nodes in a single Raft log entry.
+%%
+%% Each item must target a specific tree node (i.e.
+%% `expect_specific_node => true' is implied). All items are committed
+%% atomically in one Raft log entry, which greatly reduces consensus
+%% round-trip overhead for bulk writes.
+%%
+%% The return value is `{ok, [ItemRet]}' where each `ItemRet' corresponds to
+%% one item in `Items' in order.
+%%
+%% @see khepri_machine:put_batch/3.
+
+put_batch(StoreId, Items, Options) ->
+    Items1 = lists:map(
+               fun({PathPattern, Data}) ->
+                       Payload = khepri_payload:wrap(Data),
+                       {PathPattern, Payload,
+                        #{expect_specific_node => true}};
+                  ({PathPattern, Data, ItemOptions}) ->
+                       Payload = khepri_payload:wrap(Data),
+                       {PathPattern, Payload,
+                        ItemOptions#{expect_specific_node => true}}
+               end, Items),
+    khepri_machine:put_batch(StoreId, Items1, Options).
 
 %% -------------------------------------------------------------------
 %% create().

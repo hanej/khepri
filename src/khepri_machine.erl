@@ -57,6 +57,16 @@
 %% </ul>
 %% </td>
 %% </tr>
+%% <tr>
+%% <td style="text-align: right; vertical-align: top;">3</td>
+%% <td>
+%% <ul>
+%% <li>Added `#batch{}' command to batch multiple `#put{}' operations into a
+%% single Raft log entry, reducing consensus round-trip overhead for bulk
+%% writes.</li>
+%% </ul>
+%% </td>
+%% </tr>
 %% </table>
 
 -module(khepri_machine).
@@ -79,6 +89,7 @@
 -export([fold/5,
          fence/2,
          put/4,
+         put_batch/3,
          delete/3,
          transaction/5,
          register_trigger/5,
@@ -149,7 +160,8 @@
                    #register_projection{} |
                    #unregister_projections{} |
                    #dedup{} |
-                   #dedup_ack{}.
+                   #dedup_ack{} |
+                   #batch{}.
 %% Commands specific to this Ra machine.
 
 -type old_command() :: #unregister_projection{}.
@@ -245,6 +257,7 @@
                          delete_reason_in_node_props |
                          indirect_deletes_in_ret |
                          uniform_write_ret |
+                         batch_commands |
                          atom().
 %% Name of a state machine API behaviour.
 
@@ -383,6 +396,87 @@ put(StoreId, PathPattern, Payload, Options)
                    options = TreeAndPutOptions},
     process_command(StoreId, Command, CommandOptions);
 put(_StoreId, PathPattern, Payload, _Options) ->
+    ?khepri_misuse(invalid_payload, #{path => PathPattern,
+                                      payload => Payload}).
+
+-spec put_batch(StoreId, Items, Options) -> Ret when
+      StoreId :: khepri:store_id(),
+      Items :: [BatchItem],
+      BatchItem :: {PathPattern, Payload} | {PathPattern, Payload, ItemOptions},
+      PathPattern :: khepri_path:pattern(),
+      Payload :: khepri_payload:payload(),
+      ItemOptions :: khepri:tree_options() | khepri:put_options(),
+      Options :: khepri:command_options(),
+      Ret :: khepri:ok([write_ret()]) | khepri:error() | async_ret().
+%% @doc Creates or modifies multiple tree nodes in a single Raft log entry.
+%%
+%% This function batches multiple {@link put/4} operations into a single
+%% consensus round-trip, dramatically reducing latency for bulk writes.
+%%
+%% If the cluster's effective machine version is less than 3, the function
+%% falls back to individual sequential puts.
+%%
+%% @param StoreId the name of the Ra cluster.
+%% @param Items list of `{Path, Payload}' or `{Path, Payload, ItemOptions}'.
+%% @param Options command options such as the command type.
+%%
+%% @private
+
+put_batch(StoreId, Items, Options)
+  when ?IS_KHEPRI_STORE_ID(StoreId) andalso is_list(Items) andalso
+       is_map(Options) ->
+    case does_api_comply_with(batch_commands, StoreId) of
+        true ->
+            {CommandOptions, DefaultTreeAndPutOptions} =
+                split_command_options(StoreId, Options),
+            Commands = lists:map(
+                         fun({PathPattern, Payload}) ->
+                                 prepare_put_command(
+                                   StoreId, PathPattern, Payload,
+                                   DefaultTreeAndPutOptions);
+                            ({PathPattern, Payload, ItemOptions}) ->
+                                 MergedOptions = maps:merge(
+                                                   DefaultTreeAndPutOptions,
+                                                   ItemOptions),
+                                 prepare_put_command(
+                                   StoreId, PathPattern, Payload,
+                                   MergedOptions)
+                         end, Items),
+            Command = #batch{commands = Commands},
+            process_command(StoreId, Command, CommandOptions);
+        false ->
+            %% Fallback: sequential puts for clusters not yet at version 3.
+            lists:foldl(
+              fun(_, {error, _} = Err) ->
+                      Err;
+                 ({PathPattern, Payload}, {ok, ResultsAcc}) ->
+                      case put(StoreId, PathPattern, Payload, Options) of
+                          {ok, _} = Ok ->
+                              {ok, ResultsAcc ++ [Ok]};
+                          Error ->
+                              {ok, ResultsAcc ++ [Error]}
+                      end;
+                 ({PathPattern, Payload, ItemOptions}, {ok, ResultsAcc}) ->
+                      Opts = maps:merge(Options, ItemOptions),
+                      case put(StoreId, PathPattern, Payload, Opts) of
+                          {ok, _} = Ok ->
+                              {ok, ResultsAcc ++ [Ok]};
+                          Error ->
+                              {ok, ResultsAcc ++ [Error]}
+                      end
+              end, {ok, []}, Items)
+    end.
+
+prepare_put_command(StoreId, PathPattern, Payload, TreeAndPutOptions)
+  when ?IS_KHEPRI_PAYLOAD(Payload) ->
+    PathPattern1 = khepri_path:from_string(PathPattern),
+    khepri_path:ensure_is_valid(PathPattern1),
+    Payload1 = khepri_payload:prepare(Payload),
+    {_, FinalTreeAndPutOptions} = split_command_options(StoreId, TreeAndPutOptions),
+    #put{path = PathPattern1,
+         payload = Payload1,
+         options = FinalTreeAndPutOptions};
+prepare_put_command(_StoreId, PathPattern, Payload, _TreeAndPutOptions) ->
     ?khepri_misuse(invalid_payload, #{path => PathPattern,
                                       payload => Payload}).
 
@@ -1712,6 +1806,29 @@ apply(
     State1 = set_dedups(State, Dedups1),
     Ret = {State1, ok},
     post_apply(Ret, Meta);
+apply(
+  #{machine_version := MacVer} = Meta,
+  #batch{commands = Commands},
+  InitialState)
+  when MacVer >= 3 ->
+    %% Apply each #put{} command sequentially, threading state and accumulating
+    %% side effects. Each item calls insert_or_update_node which handles the
+    %% tree update and evaluates triggers/projections incrementally.
+    {FinalState, RevResults, SideEffects} =
+    lists:foldl(
+      fun(#put{path = PathPattern,
+               payload = Payload,
+               options = TreeAndPutOptions},
+          {StateAcc, ResultsAcc, SideEffectsAcc}) ->
+              {TreeOptions, PutOptions} = split_put_options(TreeAndPutOptions),
+              {StateAcc1, ItemRet, SideEffectsAcc1} =
+                  insert_or_update_node(
+                    StateAcc, PathPattern, Payload,
+                    PutOptions, TreeOptions, SideEffectsAcc),
+              {StateAcc1, [ItemRet | ResultsAcc], SideEffectsAcc1}
+      end, {InitialState, [], []}, Commands),
+    Ret = {ok, lists:reverse(RevResults)},
+    post_apply({FinalState, Ret, SideEffects}, Meta);
 apply(Meta, {machine_version, OldMacVer, NewMacVer}, OldState) ->
     NewState = convert_state(OldState, OldMacVer, NewMacVer),
     Ret = {NewState, ok},
@@ -1932,17 +2049,18 @@ overview(State) ->
       keep_while_conds => KeepWhileConds}.
 
 -spec version() -> MacVer when
-      MacVer :: 2.
+      MacVer :: 3.
 %% @doc Returns the state machine version.
 
 version() ->
-    2.
+    3.
 
 -spec which_module(MacVer) -> Module when
-      MacVer :: 0..2,
+      MacVer :: 0..3,
       Module :: ?MODULE.
 %% @doc Returns the state machine module corresponding to the given version.
 
+which_module(3) -> ?MODULE;
 which_module(2) -> ?MODULE;
 which_module(1) -> ?MODULE;
 which_module(0) -> ?MODULE.
@@ -2035,6 +2153,9 @@ does_api_comply_with(indirect_deletes_in_ret, MacVer)
 does_api_comply_with(uniform_write_ret, MacVer)
   when is_integer(MacVer) ->
     MacVer >= 2;
+does_api_comply_with(batch_commands, MacVer)
+  when is_integer(MacVer) ->
+    MacVer >= 3;
 does_api_comply_with(_Behaviour, MacVer)
   when is_integer(MacVer) ->
     false;
@@ -2147,46 +2268,59 @@ delete_matching_nodes(State, PathPattern, TreeOptions, SideEffects) ->
 
 add_tree_change_side_effects(
   InitialState, NewState, AppliedChanges, SideEffects) ->
-    %% We make a map where for each affected tree node, we indicate the type
-    %% of change.
-    Changes = maps:map(
-                fun
-                    (_, {Type, _NodeProps})
-                      when Type =:= create orelse Type =:= update ->
-                        Type;
-                    (_, delete) ->
-                        delete
-                end, AppliedChanges),
-    NewSideEffects = create_projection_side_effects(
-                       InitialState, NewState, Changes),
-    {NewState1, NewSideEffects1} = add_trigger_side_effects(
-                                     InitialState, NewState, Changes,
-                                     NewSideEffects),
-    SideEffects1 = lists:reverse(NewSideEffects1, SideEffects),
-    {NewState1, SideEffects1}.
-
-create_projection_side_effects(InitialState, NewState, Changes) ->
-    InitialTree = get_tree(InitialState),
-    NewTree = get_tree(NewState),
+    Triggers = get_triggers(InitialState),
     ProjectionTree0 = get_projections(NewState),
-    ProjectionTree = get_compiled_projection_tree(ProjectionTree0),
-    maps:fold(
-      fun(Path, Change, Effects) ->
-              create_projection_side_effects1(
-                InitialTree, NewTree, ProjectionTree, Path, Change, Effects)
-      end, [], Changes).
+    case Triggers =:= #{} andalso khepri_pattern_tree:is_empty(ProjectionTree0) of
+        true ->
+            {NewState, SideEffects};
+        false ->
+            %% We make a map where for each affected tree node, we indicate
+            %% the type of change.
+            Changes = maps:map(
+                        fun
+                            (_, {Type, _NodeProps})
+                              when Type =:= create orelse Type =:= update ->
+                                Type;
+                            (_, delete) ->
+                                delete
+                        end, AppliedChanges),
+            NewSideEffects = create_projection_side_effects(
+                               InitialState, NewState, AppliedChanges),
+            {NewState1, NewSideEffects1} = add_trigger_side_effects(
+                                             InitialState, NewState, Changes,
+                                             NewSideEffects),
+            SideEffects1 = lists:reverse(NewSideEffects1, SideEffects),
+            {NewState1, SideEffects1}
+    end.
+
+create_projection_side_effects(InitialState, NewState, AppliedChanges) ->
+    ProjectionTree0 = get_projections(NewState),
+    case khepri_pattern_tree:is_empty(ProjectionTree0) of
+        true ->
+            [];
+        false ->
+            InitialTree = get_tree(InitialState),
+            NewTree = get_tree(NewState),
+            ProjectionTree = get_compiled_projection_tree(ProjectionTree0),
+            maps:fold(
+              fun(Path, ChangeEntry, Effects) ->
+                      create_projection_side_effects1(
+                        InitialTree, NewTree, ProjectionTree,
+                        Path, ChangeEntry, Effects)
+              end, [], AppliedChanges)
+    end.
 
 create_projection_side_effects1(
-  InitialTree, NewTree, ProjectionTree, Path, Change, Effects) ->
+  InitialTree, NewTree, ProjectionTree, Path, ChangeEntry, Effects) ->
     create_projection_side_effects2(
-      InitialTree, NewTree, ProjectionTree, Path, Change, Effects).
+      InitialTree, NewTree, ProjectionTree, Path, ChangeEntry, Effects).
 
 create_projection_side_effects2(
-  InitialTree, NewTree, ProjectionTree, Path, Change, Effects) ->
-    PatternMatchingTree = case Change of
-                              create ->
+  InitialTree, NewTree, ProjectionTree, Path, ChangeEntry, Effects) ->
+    PatternMatchingTree = case ChangeEntry of
+                              {create, _} ->
                                   NewTree;
-                              update ->
+                              {update, _} ->
                                   NewTree;
                               delete ->
                                   InitialTree
@@ -2199,41 +2333,46 @@ create_projection_side_effects2(
               lists:foldl(
                 fun(Projection, Effects2) ->
                         evaluate_projection(
-                          InitialTree, NewTree, Path, Projection, Effects2)
+                          InitialTree, Path, ChangeEntry, Projection, Effects2)
                 end, Effects1, Projections)
       end,
       Effects).
 
--spec evaluate_projection(InitialTree, NewTree, Path, Projection, Effects) ->
-    Ret when
+-spec evaluate_projection(InitialTree, Path, ChangeEntry, Projection,
+                          Effects) -> Ret when
       InitialTree :: khepri_tree:tree(),
-      NewTree :: khepri_tree:tree(),
       Path :: khepri_path:native_path(),
+      ChangeEntry :: {create | update, khepri:node_props()} | delete,
       Projection :: khepri_projection:projection(),
       Effects :: ra_machine:effects(),
       Ret :: ra_machine:effects().
 %% @private
 
 evaluate_projection(
-  InitialTree, NewTree, Path, Projection, Effects) ->
-    FindOptions = #{props_to_return => ?PROJECTION_PROPS_TO_RETURN,
-                    expect_specific_node => true},
-    InitialRet = khepri_tree:find_matching_nodes(
-                   InitialTree, Path, FindOptions),
-    InitialProps = case InitialRet of
-                       {ok, #{Path := InitialProps0}} ->
-                           InitialProps0;
+  InitialTree, Path, ChangeEntry, Projection, Effects) ->
+    InitialProps = case ChangeEntry of
+                       {create, _} ->
+                           %% Node did not exist before this change.
+                           #{};
                        _ ->
-                           #{}
+                           FindOptions = #{props_to_return =>
+                                              ?PROJECTION_PROPS_TO_RETURN,
+                                          expect_specific_node => true},
+                           case khepri_tree:find_matching_nodes(
+                                  InitialTree, Path, FindOptions) of
+                               {ok, #{Path := Props}} -> Props;
+                               _                      -> #{}
+                           end
                    end,
-    NewRet = khepri_tree:find_matching_nodes(
-               NewTree, Path, FindOptions),
-    NewProps = case NewRet of
-                     {ok, #{Path := NewProps0}} ->
-                         NewProps0;
-                     _ ->
-                         #{}
-                 end,
+    NewProps = case ChangeEntry of
+                   delete ->
+                       %% Node no longer exists after this change.
+                       #{};
+                   {_, NodeProps} ->
+                       %% Node props are already available from AppliedChanges,
+                       %% which now includes child_names. No traversal needed.
+                       NodeProps
+               end,
     Trigger = #trigger_projection{path = Path,
                                   old_props = InitialProps,
                                   new_props = NewProps,
@@ -2736,7 +2875,11 @@ convert_state1(State, 0, 1) ->
 convert_state1(State, 1, 2) ->
     Tree = get_tree(State),
     Tree1 = khepri_tree:convert_tree(Tree, 1, 2),
-    set_tree(State, Tree1).
+    set_tree(State, Tree1);
+convert_state1(State, 2, 3) ->
+    %% Version 3 adds the `#batch{}' command. No state structure changes are
+    %% needed; the transition is a no-op.
+    State.
 
 -spec update_projections(OldState, NewState) -> ok when
       OldState :: khepri_machine:state(),
