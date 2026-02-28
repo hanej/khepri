@@ -1665,6 +1665,7 @@ apply(
     Triggers1 = Triggers#{TriggerId => #{sproc => StoredProcPath1,
                                          event_filter => EventFilter1}},
     State1 = set_triggers(State, Triggers1),
+    ok = clear_compiled_trigger_tree(),
     Ret = {State1, ok},
     post_apply(Ret, Meta);
 apply(
@@ -1994,6 +1995,7 @@ snapshot_installed(
     OldState1 = convert_state(OldState, OldMacVer, NewMacVer),
     ok = update_projections(OldState1, NewState),
     ok = clear_compiled_projection_tree(),
+    ok = clear_compiled_trigger_tree(),
     [].
 
 %% @private
@@ -2419,36 +2421,38 @@ add_trigger_side_effects(InitialState, NewState, Changes, SideEffects) ->
     end.
 
 list_triggered_sprocs(InitialTree, NewTree, Changes, Triggers) ->
+    CompiledTriggerTree = get_compiled_trigger_tree(Triggers),
     TriggeredStoredProcs =
     maps:fold(
       fun(Path, Change, TSP) ->
-              % For each change, we evaluate each trigger.
-              Tree = case Change of
-                         delete ->
-                             InitialTree;
-                         _ ->
-                             NewTree
-                     end,
-              maps:fold(
-                fun(TriggerId, TriggerProps, TSP1) ->
-                        evaluate_trigger(
-                          Tree, Path, Change, TriggerId, TriggerProps, TSP1)
-                end, TSP, Triggers)
+              PatternMatchingTree = case Change of
+                                        delete -> InitialTree;
+                                        _      -> NewTree
+                                    end,
+              khepri_pattern_tree:fold_matching(
+                CompiledTriggerTree, PatternMatchingTree, Path,
+                fun(_PathPattern, MatchingTriggers, TSP1) ->
+                        lists:foldl(
+                          fun({TriggerId, TriggerProps}, TSP2) ->
+                                  evaluate_trigger(
+                                    PatternMatchingTree, Path, Change,
+                                    TriggerId, TriggerProps, TSP2)
+                          end, TSP1, MatchingTriggers)
+                end, TSP)
       end, [], Changes),
     sort_triggered_sprocs(TriggeredStoredProcs).
 
 evaluate_trigger(
   Tree, Path, Change, TriggerId,
   #{sproc := StoredProcPath,
-    event_filter := #evf_tree{path = PathPattern,
-                              props = EventFilterProps} = EventFilter},
+    event_filter := #evf_tree{props = EventFilterProps} = EventFilter},
   TriggeredStoredProcs) ->
-    %% For each trigger based on a tree event:
-    %%   1. we verify the path of the changed tree node matches the monitored
-    %%      path pattern in the event filter.
-    %%   2. we verify the type of change matches the change filter in the
-    %%      event filter.
-    PathMatches = khepri_tree:does_path_match(Path, PathPattern, Tree),
+    %% The path already matches the pattern: fold_matching/5 in
+    %% list_triggered_sprocs/4 only invokes this function for triggers whose
+    %% path pattern matches the changed path.
+    %%
+    %% We only need to verify the type of change matches the change filter in
+    %% the event filter.
     DefaultWatchedChanges = [create, update, delete],
     WatchedChanges = case EventFilterProps of
                          #{on_actions := []} ->
@@ -2460,7 +2464,7 @@ evaluate_trigger(
                              DefaultWatchedChanges
                      end,
     ChangeMatches = lists:member(Change, WatchedChanges),
-    case PathMatches andalso ChangeMatches of
+    case ChangeMatches of
         true ->
             %% We then locate the stored procedure. If the path doesn't point
             %% to an existing tree node, or if this tree node is not a stored
@@ -2489,7 +2493,7 @@ evaluate_trigger(
             TriggeredStoredProcs
     end;
 evaluate_trigger(
-  _Root, _Path, _Change, _TriggerId, _TriggerProps, TriggeredStoredProcs) ->
+  _Tree, _Path, _Change, _TriggerId, _TriggerProps, TriggeredStoredProcs) ->
     TriggeredStoredProcs.
 
 find_stored_proc(Tree, StoredProcPath) ->
@@ -2570,6 +2574,71 @@ get_compiled_projection_tree(SourceProjectionTree) ->
 
 clear_compiled_projection_tree() ->
     erase(compiled_projection_tree),
+    ok.
+
+-spec get_compiled_trigger_tree(Triggers) -> CompiledTriggerTree when
+      Triggers :: khepri_machine:triggers_map(),
+      CompiledTriggerTree :: khepri_pattern_tree:tree(
+                               [{khepri:trigger_id(),
+                                 #{sproc := khepri_path:native_path(),
+                                   event_filter :=
+                                     khepri_evf:event_filter()}}]).
+%% @doc Gets a compiled pattern tree built from the triggers map.
+%%
+%% This compiled tree enables efficient trigger dispatch: for a given changed
+%% path, only triggers whose patterns match that path are visited via
+%% {@link khepri_pattern_tree:fold_matching/5}, rather than scanning all
+%% registered triggers with {@link khepri_tree:does_path_match/3}.
+%%
+%% The compiled tree is cached in the process dictionary and must be
+%% invalidated via {@link clear_compiled_trigger_tree/0} whenever the
+%% triggers map changes.
+%%
+%% @see clear_compiled_trigger_tree/0.
+%%
+%% @private
+
+get_compiled_trigger_tree(Triggers) ->
+    case get(compiled_trigger_tree) of
+        undefined ->
+            TriggerTree =
+            maps:fold(
+              fun(TriggerId,
+                  #{event_filter := #evf_tree{path = PathPattern}} =
+                    TriggerProps,
+                  TreeAcc) ->
+                      khepri_pattern_tree:update(
+                        TreeAcc, PathPattern,
+                        fun(?NO_PAYLOAD) ->
+                                [{TriggerId, TriggerProps}];
+                           (Existing) ->
+                                [{TriggerId, TriggerProps} | Existing]
+                        end);
+                 (_TriggerId, _TriggerProps, TreeAcc) ->
+                      %% Non-tree event filters are not indexed in the
+                      %% pattern tree.
+                      TreeAcc
+              end, khepri_pattern_tree:empty(), Triggers),
+            CompiledTriggerTree = khepri_pattern_tree:compile(TriggerTree),
+            put(compiled_trigger_tree, CompiledTriggerTree),
+            CompiledTriggerTree;
+        CompiledTriggerTree ->
+            CompiledTriggerTree
+    end.
+
+-spec clear_compiled_trigger_tree() -> ok.
+%% @doc Erases the cached trigger pattern tree.
+%%
+%% This function must be called whenever the triggers map is changed so that
+%% the next call to {@link get_compiled_trigger_tree/1} rebuilds it from the
+%% updated triggers map.
+%%
+%% @see get_compiled_trigger_tree/1.
+%%
+%% @private
+
+clear_compiled_trigger_tree() ->
+    erase(compiled_trigger_tree),
     ok.
 
 %% -------------------------------------------------------------------
